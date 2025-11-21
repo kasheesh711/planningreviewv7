@@ -3,7 +3,7 @@ import {
     LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, AreaChart, Area, ReferenceLine, ComposedChart
 } from 'recharts';
 import {
-    Upload, Filter, Package, Calendar, ChevronDown, Search, ToggleLeft, ToggleRight, AlertTriangle, X, Table, SlidersHorizontal, ArrowUpDown, CheckSquare, Square, Activity, Layers, Factory, Network, FileSpreadsheet, ArrowRight, Warehouse, Box, ArrowLeftRight, MapPin, RefreshCw, RotateCcw, PanelLeft, Sun, Moon, MoreHorizontal, Share2, LayoutDashboard, Clock
+    Upload, Filter, Package, Calendar, ChevronDown, Search, ToggleLeft, ToggleRight, AlertTriangle, X, Table, SlidersHorizontal, ArrowUpDown, CheckSquare, Square, Activity, Layers, Factory, Network, FileSpreadsheet, ArrowRight, Warehouse, Box, ArrowLeftRight, MapPin, RefreshCw, RotateCcw, PanelLeft, Sun, Moon, MoreHorizontal, Share2, LayoutDashboard, Clock, Move, MousePointer2, Plus, Minus, Maximize
 } from 'lucide-react';
 
 // --- CONFIGURATION ---
@@ -83,20 +83,37 @@ const DEFAULT_BOM = [
     { parent: 'AAG620-MR2', child: 'BAB250-MR1', ratio: 0.5, plant: 'MYBGPM' }, 
 ];
 
-// --- Network Analysis Component (Obsidian Style) ---
+// --- Network Analysis Component (High Performance) ---
 const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
     const canvasRef = useRef(null);
+    const containerRef = useRef(null);
+    const requestRef = useRef();
+    
     const [hideOrphans, setHideOrphans] = useState(false);
-    const [metricMode, setMetricMode] = useState('Type'); // Type, Health
-    const [hoveredNode, setHoveredNode] = useState(null);
-    const animationRef = useRef(null);
+    const [metricMode, setMetricMode] = useState('Type'); 
+    const [spacing, setSpacing] = useState(50);
+
+    // Physics State (Ref to avoid re-renders)
+    const simState = useRef({
+        nodes: [],
+        links: [],
+        transform: { x: 0, y: 0, k: 0.75 }, // Start Zoom
+        isDragging: false,
+        dragNode: null,
+        lastPan: null,
+        hoverNode: null,
+        width: 0,
+        height: 0,
+        alpha: 1, // Simulation Heat
+        lastSpacing: 50
+    });
 
     // 1. Prepare Graph Data
     const graphData = useMemo(() => {
         const nodesMap = new Map();
         const links = [];
 
-        // Extract Nodes from Inventory Data
+        // Nodes from Inventory
         rawData.forEach(row => {
             const id = `${row['Item Code']}|${row['Inv Org']}`;
             if (!nodesMap.has(id)) {
@@ -110,16 +127,16 @@ const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
                     itemCode: row['Item Code'],
                     invOrg: row['Inv Org'],
                     type,
+                    // Random start pos
                     x: Math.random() * 800,
                     y: Math.random() * 600,
-                    vx: 0,
-                    vy: 0,
+                    vx: 0, vy: 0,
                     degree: 0,
                     currentInv: 0,
                     targetInv: 0
                 });
             }
-            // Aggregate latest Inventory for Metrics
+            // Metrics
             const node = nodesMap.get(id);
             if (row.Metric === 'Tot.Inventory (Forecast)' && row._dateObj) {
                  if (node.currentInv === 0) node.currentInv = row.Value;
@@ -131,11 +148,10 @@ const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
 
         const nodes = Array.from(nodesMap.values());
 
-        // Create Links from BOM (Parent -> Child)
+        // Links from BOM
         bomData.forEach(bom => {
             const parentId = `${bom.parent}|${bom.plant}`;
             const childId = `${bom.child}|${bom.plant}`;
-            
             if (nodesMap.has(parentId) && nodesMap.has(childId)) {
                 links.push({ source: parentId, target: childId, type: 'BOM' });
                 nodesMap.get(parentId).degree++;
@@ -143,10 +159,9 @@ const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
             }
         });
 
-        // Create Links for Transfers (Plant FG -> DC FG)
+        // Links for Transfers (FG->DC)
         const plantNodes = nodes.filter(n => n.type === 'FG');
         const dcNodes = nodes.filter(n => n.type === 'DC');
-
         plantNodes.forEach(pNode => {
             dcNodes.forEach(dNode => {
                 if (pNode.itemCode === dNode.itemCode) {
@@ -157,155 +172,356 @@ const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
             });
         });
 
-        return { nodes, links, nodesMap };
+        return { nodes, links };
     }, [rawData, bomData]);
 
-    // 2. Simulation Loop
+    // 2. Sync Props to Sim State
     useEffect(() => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        canvas.width = canvas.offsetWidth;
-        canvas.height = canvas.offsetHeight;
+        // Merge new data with existing positions to prevent resets
+        const currentNodes = simState.current.nodes;
         
-        let nodes = graphData.nodes.map(n => ({...n})); // Clone for local mutation
-        let links = graphData.links.map(l => ({
-            source: nodes.find(n => n.id === l.source),
-            target: nodes.find(n => n.id === l.target),
+        let newNodes = graphData.nodes.map(n => {
+            const existing = currentNodes.find(en => en.id === n.id);
+            return existing ? { ...existing, ...n } : { 
+                ...n, 
+                x: Math.random() * (simState.current.width || 800), 
+                y: Math.random() * (simState.current.height || 600) 
+            };
+        });
+
+        let newLinks = graphData.links.map(l => ({
+            source: newNodes.find(n => n.id === l.source),
+            target: newNodes.find(n => n.id === l.target),
             type: l.type
         })).filter(l => l.source && l.target);
 
         if (hideOrphans) {
             const activeIds = new Set();
-            links.forEach(l => { activeIds.add(l.source.id); activeIds.add(l.target.id); });
-            nodes = nodes.filter(n => activeIds.has(n.id));
+            newLinks.forEach(l => { activeIds.add(l.source.id); activeIds.add(l.target.id); });
+            newNodes = newNodes.filter(n => activeIds.has(n.id));
         }
 
-        // Center initialization
-        const cx = canvas.width / 2;
-        const cy = canvas.height / 2;
-        nodes.forEach(n => { n.x = cx + (Math.random() - 0.5) * 200; n.y = cy + (Math.random() - 0.5) * 200; });
+        simState.current.nodes = newNodes;
+        simState.current.links = newLinks;
+        simState.current.alpha = 1; // Re-heat simulation
+    }, [graphData, hideOrphans]);
 
-        // Construct selected ID string
-        const selectedIdStr = selectedNode ? `${selectedNode.itemCode}|${selectedNode.invOrg}` : null;
-
-        const tick = () => {
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
+    // 3. Auto-Focus Selection
+    useEffect(() => {
+        if (selectedNode && simState.current.nodes.length > 0) {
+            const targetId = `${selectedNode.itemCode}|${selectedNode.invOrg}`;
+            const targetNode = simState.current.nodes.find(n => n.id === targetId);
             
-            // Physics
-            // 1. Repulsion
-            for (let i = 0; i < nodes.length; i++) {
-                for (let j = i + 1; j < nodes.length; j++) {
-                    const dx = nodes[i].x - nodes[j].x;
-                    const dy = nodes[i].y - nodes[j].y;
-                    const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-                    const force = 2000 / (dist * dist); // Coulomb-like
-                    const fx = (dx / dist) * force;
-                    const fy = (dy / dist) * force;
-                    nodes[i].vx += fx; nodes[i].vy += fy;
-                    nodes[j].vx -= fx; nodes[j].vy -= fy;
-                }
+            if (targetNode) {
+                const k = 1.5; // Zoom level
+                // Center calculation: screenCenter - (nodePos * zoom)
+                const tx = (simState.current.width / 2) - (targetNode.x * k);
+                const ty = (simState.current.height / 2) - (targetNode.y * k);
+                
+                // Animate transform (simple lerp could go here, but direct set for now)
+                simState.current.transform = { x: tx, y: ty, k };
+                simState.current.alpha = 0.3; // Wake up physics briefly
             }
-            
-            // 2. Attraction (Springs)
-            links.forEach(link => {
-                const dx = link.target.x - link.source.x;
-                const dy = link.target.y - link.source.y;
-                const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-                const force = (dist - 60) * 0.05; // Hooke-like
-                const fx = (dx / dist) * force;
-                const fy = (dy / dist) * force;
-                link.source.vx += fx; link.source.vy += fy;
-                link.target.vx -= fx; link.target.vy -= fy;
-            });
+        }
+    }, [selectedNode]);
 
-            // 3. Center Gravity
-            nodes.forEach(n => {
-                n.vx += (cx - n.x) * 0.015;
-                n.vy += (cy - n.y) * 0.015;
-                n.vx *= 0.9; // Damping
-                n.vy *= 0.9;
-                n.x += n.vx;
-                n.y += n.vy;
-            });
+    // 4. Physics & Render Loop
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+
+        // Update Spacing Force
+        if (Math.abs(simState.current.lastSpacing - spacing) > 1) {
+            simState.current.alpha = 0.5;
+            simState.current.lastSpacing = spacing;
+        }
+
+        const animate = () => {
+            const { nodes, links, transform, width, height, alpha } = simState.current;
+            
+            // --- PHYSICS (Spatial Hash) ---
+            if (alpha > 0.01 || simState.current.isDragging) {
+                const k_repulse = 50 + (spacing * 5); // Slider controlled
+                const k_spring = 0.04;
+                const k_center = 0.015;
+                const grid_size = 100;
+                
+                // Build Grid
+                const grid = new Map();
+                nodes.forEach(n => {
+                    const gx = Math.floor(n.x / grid_size);
+                    const gy = Math.floor(n.y / grid_size);
+                    const key = `${gx},${gy}`;
+                    if (!grid.has(key)) grid.set(key, []);
+                    grid.get(key).push(n);
+                });
+
+                // Calculate Forces
+                nodes.forEach(node => {
+                    if (node === simState.current.dragNode) return;
+                    let fx = 0, fy = 0;
+
+                    // Repulsion (Neighbors only)
+                    const gx = Math.floor(node.x / grid_size);
+                    const gy = Math.floor(node.y / grid_size);
+                    for (let x = gx - 1; x <= gx + 1; x++) {
+                        for (let y = gy - 1; y <= gy + 1; y++) {
+                            const cellNodes = grid.get(`${x},${y}`);
+                            if (cellNodes) {
+                                for (const other of cellNodes) {
+                                    if (node !== other) {
+                                        const dx = node.x - other.x;
+                                        const dy = node.y - other.y;
+                                        let distSq = dx*dx + dy*dy;
+                                        if (distSq === 0) distSq = 1;
+                                        if (distSq < 25000) { // Cutoff
+                                            const f = k_repulse / distSq;
+                                            fx += (node.x - other.x) * (f/Math.sqrt(distSq)); // Normalize direction
+                                            fy += (node.y - other.y) * (f/Math.sqrt(distSq));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Center Gravity
+                    fx += (width/2 - node.x) * k_center;
+                    fy += (height/2 - node.y) * k_center;
+
+                    // Apply
+                    node.vx = (node.vx + fx) * 0.9;
+                    node.vy = (node.vy + fy) * 0.9;
+                    
+                    const maxSpeed = 15 * alpha;
+                    const v = Math.sqrt(node.vx*node.vx + node.vy*node.vy);
+                    if (v > maxSpeed) {
+                        node.vx = (node.vx / v) * maxSpeed;
+                        node.vy = (node.vy / v) * maxSpeed;
+                    }
+
+                    node.x += node.vx;
+                    node.y += node.vy;
+                });
+
+                // Springs
+                const springLen = 30 + (spacing * 0.5);
+                links.forEach(link => {
+                    const dx = link.target.x - link.source.x;
+                    const dy = link.target.y - link.source.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy) || 1;
+                    const f = (dist - springLen) * k_spring;
+                    const fx = (dx/dist) * f;
+                    const fy = (dy/dist) * f;
+                    
+                    if (link.source !== simState.current.dragNode) {
+                        link.source.vx += fx; link.source.vy += fy;
+                    }
+                    if (link.target !== simState.current.dragNode) {
+                        link.target.vx -= fx; link.target.vy -= fy;
+                    }
+                });
+
+                // Cooldown
+                if (!simState.current.isDragging) simState.current.alpha *= 0.98;
+            }
+
+            // --- RENDER ---
+            ctx.clearRect(0, 0, width, height);
+            ctx.save();
+            ctx.translate(transform.x, transform.y);
+            ctx.scale(transform.k, transform.k);
 
             // Draw Links
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1 / transform.k;
+            const selectedIdStr = selectedNode ? `${selectedNode.itemCode}|${selectedNode.invOrg}` : null;
+            
             links.forEach(link => {
-                const isConnectedToSelection = selectedIdStr && (link.source.id === selectedIdStr || link.target.id === selectedIdStr);
+                const isConnected = selectedIdStr && (link.source.id === selectedIdStr || link.target.id === selectedIdStr);
                 ctx.beginPath();
                 ctx.moveTo(link.source.x, link.source.y);
                 ctx.lineTo(link.target.x, link.target.y);
-                if (isConnectedToSelection) {
-                    ctx.strokeStyle = isDarkMode ? 'rgba(99,102,241,0.6)' : 'rgba(79,70,229,0.6)';
-                    ctx.lineWidth = 2;
+                if (isConnected) {
+                    ctx.strokeStyle = isDarkMode ? '#818cf8' : '#4f46e5'; // Indigo 400/600
+                    ctx.globalAlpha = 0.8;
+                    ctx.lineWidth = 2 / transform.k;
                 } else {
-                    ctx.strokeStyle = isDarkMode ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.1)';
-                    ctx.lineWidth = 1;
+                    ctx.strokeStyle = isDarkMode ? '#ffffff' : '#000000';
+                    ctx.globalAlpha = selectedIdStr ? 0.05 : (isDarkMode ? 0.1 : 0.15);
+                    ctx.lineWidth = 1 / transform.k;
                 }
                 ctx.stroke();
             });
+            ctx.globalAlpha = 1;
 
             // Draw Nodes
             nodes.forEach(node => {
-                ctx.beginPath();
-                const isSelected = node.id === selectedIdStr;
-                const radius = isSelected ? 6 : 4;
-                ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
-                
-                // Color Logic
+                // Status Color
+                let fill = '#94a3b8';
                 if (metricMode === 'Health') {
-                   const ratio = node.targetInv > 0 ? node.currentInv / node.targetInv : 1;
-                   if (ratio < 0.2) ctx.fillStyle = '#ef4444'; // Critical
-                   else if (ratio < 0.8) ctx.fillStyle = '#f59e0b'; // Warning
-                   else ctx.fillStyle = '#10b981'; // Good
+                    const ratio = node.targetInv > 0 ? node.currentInv / node.targetInv : 1;
+                    if (ratio < 0.2) fill = '#ef4444';
+                    else if (ratio < 0.8) fill = '#f59e0b';
+                    else fill = '#10b981';
                 } else {
-                   // Type Logic
-                   if (node.type === 'RM') ctx.fillStyle = '#6366f1';
-                   else if (node.type === 'FG') ctx.fillStyle = '#10b981';
-                   else ctx.fillStyle = '#06b6d4';
+                    if (node.type === 'RM') fill = '#6366f1'; // Indigo
+                    else if (node.type === 'FG') fill = '#10b981'; // Emerald
+                    else fill = '#06b6d4'; // Cyan
                 }
+
+                // State Styles
+                const isSelected = node.id === selectedIdStr;
+                const isNeighbor = selectedIdStr && links.some(l => (l.source.id === selectedIdStr && l.target.id === node.id) || (l.target.id === selectedIdStr && l.source.id === node.id));
+                const isDimmed = selectedIdStr && !isSelected && !isNeighbor;
+
+                ctx.beginPath();
+                // Size: Logarithmic scale based on degree
+                const radius = (4 + Math.log(node.degree + 1) * 2) * (isSelected ? 1.5 : 1);
                 
+                ctx.arc(node.x, node.y, radius, 0, Math.PI*2);
+                ctx.fillStyle = isDimmed ? (isDarkMode ? '#1e293b' : '#e2e8f0') : fill;
                 ctx.fill();
-                
+
                 // Selection Ring
                 if (isSelected) {
                     ctx.strokeStyle = isDarkMode ? '#fff' : '#000';
-                    ctx.lineWidth = 2;
+                    ctx.lineWidth = 2 / transform.k;
                     ctx.stroke();
                 }
 
-                // Hover Effect (simple distance check could go here, omitted for brevity)
-                if (hoveredNode && hoveredNode.id === node.id) {
-                    ctx.strokeStyle = isDarkMode ? '#fff' : '#000';
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
+                // Text Label (LOD)
+                if (transform.k > 0.8 || isSelected || isNeighbor || node.type === 'FG') {
+                    if (!isDimmed) {
+                        ctx.fillStyle = isDarkMode ? '#f1f5f9' : '#1e293b';
+                        ctx.font = `${isSelected ? 'bold' : ''} ${10/transform.k}px sans-serif`;
+                        ctx.textAlign = 'center';
+                        ctx.fillText(node.itemCode, node.x, node.y + radius + (12/transform.k));
+                    }
                 }
             });
 
-            animationRef.current = requestAnimationFrame(tick);
+            ctx.restore();
+            requestRef.current = requestAnimationFrame(animate);
         };
 
-        tick();
-        return () => cancelAnimationFrame(animationRef.current);
-    }, [graphData, hideOrphans, metricMode, isDarkMode, hoveredNode, selectedNode]);
+        requestRef.current = requestAnimationFrame(animate);
+        return () => cancelAnimationFrame(requestRef.current);
+    }, [hideOrphans, metricMode, isDarkMode, selectedNode, spacing]);
 
-    // Interaction
+    // --- Resize Observer ---
+    useEffect(() => {
+        const resize = () => {
+            if (containerRef.current && canvasRef.current) {
+                canvasRef.current.width = containerRef.current.offsetWidth;
+                canvasRef.current.height = containerRef.current.offsetHeight;
+                simState.current.width = containerRef.current.offsetWidth;
+                simState.current.height = containerRef.current.offsetHeight;
+                simState.current.alpha = 0.5;
+            }
+        };
+        window.addEventListener('resize', resize);
+        resize();
+        return () => window.removeEventListener('resize', resize);
+    }, []);
+
+    // --- Event Handlers ---
+    const getMousePos = (e) => {
+        const rect = canvasRef.current.getBoundingClientRect();
+        return {
+            x: (e.clientX - rect.left),
+            y: (e.clientY - rect.top)
+        };
+    };
+
+    const handleMouseDown = (e) => {
+        const { x, y } = getMousePos(e);
+        const { transform, nodes } = simState.current;
+        
+        // World Coords
+        const wx = (x - transform.x) / transform.k;
+        const wy = (y - transform.y) / transform.k;
+
+        // Hit Test
+        const clicked = nodes.find(n => {
+            const r = 10; // Hit radius
+            return Math.abs(n.x - wx) < r && Math.abs(n.y - wy) < r;
+        });
+
+        if (clicked) {
+            simState.current.dragNode = clicked;
+            simState.current.isDragging = true;
+            simState.current.alpha = 1;
+            // We don't necessarily select it here to avoid conflict with parent selection, 
+            // but we could invoke a callback if we wanted click-to-select
+        } else {
+            simState.current.isDragging = true;
+            simState.current.lastPan = { x, y };
+        }
+    };
+
     const handleMouseMove = (e) => {
-        // Placeholder for advanced interactivity if needed later
+        const { x, y } = getMousePos(e);
+        const { transform, isDragging, dragNode, lastPan } = simState.current;
+
+        if (dragNode) {
+            dragNode.x = (x - transform.x) / transform.k;
+            dragNode.y = (y - transform.y) / transform.k;
+            dragNode.vx = 0; dragNode.vy = 0;
+            simState.current.alpha = 0.6;
+        } else if (isDragging && lastPan) {
+            transform.x += x - lastPan.x;
+            transform.y += y - lastPan.y;
+            simState.current.lastPan = { x, y };
+        }
+    };
+
+    const handleMouseUp = () => {
+        simState.current.isDragging = false;
+        simState.current.dragNode = null;
+        simState.current.lastPan = null;
+    };
+
+    const handleWheel = (e) => {
+        e.preventDefault();
+        const { x, y } = getMousePos(e);
+        const { transform } = simState.current;
+        
+        const zoomIntensity = 0.001;
+        const zoom = Math.exp(-e.deltaY * zoomIntensity);
+        const newK = Math.min(Math.max(0.1, transform.k * zoom), 5);
+        
+        // Zoom towards mouse
+        const wx = (x - transform.x) / transform.k;
+        const wy = (y - transform.y) / transform.k;
+        
+        transform.x = x - wx * newK;
+        transform.y = y - wy * newK;
+        transform.k = newK;
     };
 
     return (
         <div className={`flex flex-col h-full rounded-2xl border shadow-sm overflow-hidden ${isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
-            {/* Controls */}
-            <div className={`p-4 border-b flex items-center justify-between ${isDarkMode ? 'border-slate-800 bg-slate-900' : 'border-slate-100 bg-white'}`}>
+            {/* Controls Header */}
+            <div className={`p-3 border-b flex items-center justify-between ${isDarkMode ? 'border-slate-800 bg-slate-900' : 'border-slate-100 bg-white'}`}>
                  <div className="flex items-center gap-4">
                     <div className="flex items-center gap-2">
-                        <Network className="w-5 h-5 text-indigo-500" />
-                        <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Network Brain</h3>
+                        <Network className="w-4 h-4 text-indigo-500" />
+                        <h3 className={`font-bold text-sm ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Network Brain</h3>
                     </div>
-                    <div className={`h-6 w-px ${isDarkMode ? 'bg-slate-800' : 'bg-slate-200'}`} />
-                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <div className={`h-4 w-px ${isDarkMode ? 'bg-slate-800' : 'bg-slate-200'}`} />
+                    
+                    {/* Physics Slider */}
+                    <div className="flex items-center gap-2 w-32">
+                        <Move className="w-3 h-3 text-slate-400" />
+                        <input 
+                            type="range" min="1" max="100" value={spacing} 
+                            onChange={e => setSpacing(parseInt(e.target.value))}
+                            className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                        />
+                    </div>
+
+                    <label className="flex items-center gap-2 text-[10px] cursor-pointer select-none">
                         <input 
                             type="checkbox" 
                             checked={hideOrphans} 
@@ -315,35 +531,48 @@ const NetworkGraphView = ({ rawData, bomData, isDarkMode, selectedNode }) => {
                         <span className={isDarkMode ? 'text-slate-400' : 'text-slate-600'}>Hide Orphans</span>
                     </label>
                     
-                    <div className="flex items-center gap-2">
-                        <span className={`text-xs font-medium ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Color By:</span>
-                        <select 
-                            value={metricMode} 
-                            onChange={e => setMetricMode(e.target.value)}
-                            className={`text-xs border-none rounded-lg py-1 pl-2 pr-8 font-medium focus:ring-1 focus:ring-indigo-500 cursor-pointer ${isDarkMode ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-700'}`}
-                        >
-                            <option value="Type">Item Type</option>
-                            <option value="Health">Stock Health</option>
-                        </select>
-                    </div>
+                    <select 
+                        value={metricMode} 
+                        onChange={e => setMetricMode(e.target.value)}
+                        className={`text-[10px] border-none rounded bg-transparent font-medium focus:ring-0 cursor-pointer ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}
+                    >
+                        <option value="Type">Color: Type</option>
+                        <option value="Health">Color: Health</option>
+                    </select>
                  </div>
-                 <div className="flex items-center gap-2 text-[10px] font-mono text-slate-500">
-                    <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-indigo-500"></div>RM</div>
-                    <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-emerald-500"></div>FG</div>
-                    <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-cyan-500"></div>DC</div>
+                 
+                 {/* Zoom Controls */}
+                 <div className="flex items-center gap-1">
+                     <button onClick={() => simState.current.transform.k *= 1.2} className={`p-1 rounded ${isDarkMode ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-slate-100 text-slate-500'}`}><Plus size={14}/></button>
+                     <button onClick={() => simState.current.transform.k *= 0.8} className={`p-1 rounded ${isDarkMode ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-slate-100 text-slate-500'}`}><Minus size={14}/></button>
+                     <button onClick={() => {simState.current.transform = {x:0, y:0, k:0.75}; simState.current.alpha=0.5}} className={`p-1 rounded ${isDarkMode ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-slate-100 text-slate-500'}`}><Maximize size={14}/></button>
                  </div>
             </div>
             
             {/* Canvas */}
-            <div className="flex-1 relative bg-[#0f0f11] cursor-move overflow-hidden">
-                <div className="absolute top-4 left-4 pointer-events-none select-none text-white/20 text-xs font-mono">
-                    Force Directed Layout • {graphData.nodes.length} Nodes • {graphData.links.length} Edges
-                </div>
+            <div ref={containerRef} className="flex-1 relative bg-[#0f0f11] cursor-move overflow-hidden touch-none">
                 <canvas 
                     ref={canvasRef} 
                     className="w-full h-full block"
+                    onMouseDown={handleMouseDown}
                     onMouseMove={handleMouseMove}
+                    onMouseUp={handleMouseUp}
+                    onMouseLeave={handleMouseUp}
+                    onWheel={handleWheel}
                 />
+                
+                {/* Overlay Legend */}
+                <div className="absolute bottom-3 left-3 pointer-events-none flex gap-3">
+                    <div className="flex items-center gap-1.5 bg-black/40 backdrop-blur px-2 py-1 rounded text-[10px] text-white border border-white/10">
+                        <div className="w-2 h-2 rounded-full bg-indigo-500"></div>RM
+                    </div>
+                    <div className="flex items-center gap-1.5 bg-black/40 backdrop-blur px-2 py-1 rounded text-[10px] text-white border border-white/10">
+                        <div className="w-2 h-2 rounded-full bg-emerald-500"></div>FG
+                    </div>
+                    <div className="flex items-center gap-1.5 bg-black/40 backdrop-blur px-2 py-1 rounded text-[10px] text-white border border-white/10">
+                        <div className="w-2 h-2 rounded-full bg-cyan-500"></div>DC
+                    </div>
+                </div>
             </div>
         </div>
     );
